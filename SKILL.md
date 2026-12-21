@@ -32,7 +32,7 @@ Do **not** ask the user to install third-party black-box plugins. Write clean, a
   │   │   └── credentialPrivacy.ts      # 4-stream line-buffered UTF-8 redaction + [已打码] write guard
   │   ├── tools/
   │   │   ├── fsTools.ts                # list_dir, read_file, search_text, edit_file, edit_files, create_file
-  │   │   └── gitTools.ts               # git_read (RO, main or _worktrees/) + git_write (_worktrees/ sandbox)
+  │   │   └── gitTools.ts               # git_read (RO) + git_write (workspace-confined via cwd)
   │   └── jobs/
   │       └── jobManager.ts             # Clean-room env isolation + wait_seconds + job_list + detached -pid kill
   └── tests/
@@ -285,16 +285,16 @@ Register these 4 tool groups plus `list_projects` on `McpServer` using `zod`:
   - Output: `{ job_id: string, status: JobStatus }` (returns the job's true final status — does not overwrite an already `completed`/`failed` status with `"stopped"`).
   - Kills the **entire process group** via `process.kill(-pid, "SIGTERM")`, waits up to `2000ms`, and sends `process.kill(-pid, "SIGKILL")` if any child/grandchild survives.
 
-### Group 4: Split `git_read` (`RO`) & `git_write` (`_worktrees/` Sandbox)
+### Group 4: Split `git_read` (`RO`) & `git_write` (Workspace-Confined via `cwd`)
 - **`git_read`** (`RO` annotation — no host confirmation prompt)
-  - Input: `{ project: string, action: "status" | "diff" | "log" | "show" | "worktree_list", worktree_name?: string, paths?: string[], ref?: string, staged?: boolean, stat_only?: boolean, limit?: number (1..100, default 20) }`
+  - Input: `{ project: string, action: "status" | "diff" | "log" | "show" | "worktree_list", cwd?: string (default ".", e.g. ".worktrees/bot-memory"), paths?: string[], ref?: string, staged?: boolean, stat_only?: boolean, limit?: number (1..100, default 20) }`
   - Output: `{ stdout: string, stderr: string, truncated?: boolean }` (output capped at 200KiB, redacted; git errors throw `GIT_FAILED` → `isError: true`).
-  - When `worktree_name` is provided, `status`/`diff`/`log`/`show` execute inside `_worktrees/<worktree_name>` (throwing `WORKTREE_NOT_FOUND` if missing); when omitted, they execute on the main repo.
+  - Runs in any existing directory or worktree inside the selected project (`resolveSafe`).
 - **`git_write`** (unannotated — keeps destructive consent gate)
-  - Input: `{ project: string, action: "worktree_add" | "worktree_remove" | "add" | "commit", worktree_name: string (bare name, e.g. "feat-x"), paths?: string[] (relative to worktree root), message?: string, ref?: string }`
+  - Input: `{ project: string, action: "worktree_add" | "worktree_remove" | "add" | "commit", cwd: string (required workspace-relative path; pass "." for main repo or e.g. ".worktrees/bot-memory"), branch?: string (optional branch name for worktree_add, default "wt/<basename>"), paths?: string[] (explicit relative paths for add; "." rejected), message?: string, ref?: string }`
   - Output: `{ stdout: string, stderr: string, truncated?: boolean }` (errors throw `GIT_FAILED` → `isError: true`).
-  - Locked strictly inside `<WORKSPACE_ROOT>/_worktrees/<worktree_name>` verified by lexical + `fs.realpathSync.native`; rejects `paths` mistakenly prefixed with `_worktrees/<name>/` with `PATH_INVALID`.
-  - Both `git_read` and `git_write` hard-block `push`, `remote`, `fetch`, `pull`, `config`, `-c`, `--no-index`, `--contents`.
+  - Confined strictly to the selected project via `resolveSafe` (no hardcoded `_worktrees/` or `worktree_name` format restriction). `worktree_remove` refuses workspace root and verifies the target is a real linked git worktree.
+  - Both `git_read` and `git_write` hard-block `push`, `remote`, `fetch`, `pull`, `config`, `-c`, `--no-index`, `--contents`, and `:` pathspec magic.
 
 ---
 
@@ -342,8 +342,8 @@ Your implementation is **not done** until all 8 test suites below pass in `vites
    - Command policy matrix: `gh` allows only `pr create/view/list/diff/checks` (`GH_TOKEN` required and injected only for `gh`); `git` blocks global flags before the subcommand (`--no-pager`, `-C`, `--git-dir`); `rg`/`grep` block `--hidden`/`--no-ignore`/`-u`/`-.` before `--`; raw network binaries and exec wrappers → `COMMAND_BLOCKED`; `git push` passes only in the exact `push origin <prefix>/<name>` form without `..`, and only that shape keeps the real `HOME`.
    - E2E sanctioned push: a `wt/<name>` worktree branch committed via `git_write` reaches a local bare remote through `job_start git push origin wt/<name>`, while `push origin main` is refused before spawn.
 6. **Split `git_read` & `git_write` Sandbox**:
-   - Allows `git_read` on main repo and targeted `_worktrees/<name>` (`status`/`diff`/`staged`/`log`/`show`), and `git_write` (`worktree_add`/`add`/`commit`/`worktree_remove`) strictly inside `_worktrees/`.
-   - Rejects `_worktrees/<name>/` prefixed `paths` with `PATH_INVALID`, throws `GIT_FAILED` on git command errors, and hard-blocks `push`, `remote`, `config`, `-c`, `--no-index`, `--contents`, and escaping paths/symlinks.
+   - Allows `git_read` and `git_write` (`worktree_add`/`add`/`commit`/`worktree_remove`) on any in-project directory or worktree via `cwd` (e.g. `.worktrees/bot-memory` or main repo `.`).
+   - Refuses `worktree_remove` on workspace root or plain non-worktree directories, throws `GIT_FAILED` on git command errors, and hard-blocks `push`, `remote`, `config`, `-c`, `--no-index`, `--contents`, `:` pathspec magic, and escaping paths/symlinks.
 7. **End-to-End `/mcp` over HTTP (smoke & annotations)**:
    - `401` without a token; bare paths (`/mcp`, `/oauth/register`, `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`) return a bare `404`.
    - Path-aware discovery documents reachable (`/.well-known/oauth-authorization-server/<PREFIX>` returns prefixed `token_endpoint`; `/.well-known/oauth-protected-resource/<PREFIX>/mcp` returns prefixed `resource`).
